@@ -1,5 +1,7 @@
 import 'package:firebase_core/firebase_core.dart';
 
+import 'config/env.dart';
+
 /// Explicit Firebase config for the `why-not-cafe-prod` project — no
 /// `google-services.json`, no Gradle `google-services` plugin.
 ///
@@ -15,4 +17,12 @@ class DefaultFirebaseOptions {
     projectId: 'why-not-cafe-prod',
     storageBucket: 'why-not-cafe-prod.firebasestorage.app',
   );
+
+  /// Local testing only (see `Env.useFirebaseEmulator`): same app, but the
+  /// emulator's project id, so the TV reads the data billing_cafe's local
+  /// emulator holds. Never reaches a real Firebase server.
+  static FirebaseOptions get emulator => android.copyWith(
+        projectId: Env.emulatorProjectId,
+        storageBucket: '${Env.emulatorProjectId}.appspot.com',
+      );
 }

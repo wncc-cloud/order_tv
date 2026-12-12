@@ -26,6 +26,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            // A separate app on the TV, so a test build never replaces the real one.
+            applicationIdSuffix = ".dev"
+        }
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.

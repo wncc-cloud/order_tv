@@ -19,6 +19,7 @@ import '../services/tv_offline_prefs.dart';
 // deleted: see `lib/widgets/idle_media_slideshow.dart` for the full logic
 // if this ever needs to come back.
 // import '../widgets/idle_media_slideshow.dart';
+import '../widgets/idle_video_loop.dart';
 import '../widgets/order_tile.dart';
 import '../widgets/tv_offline_view.dart';
 import '../widgets/tv_status_overlay.dart';
@@ -77,6 +78,11 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
   /// because it cannot be fetched while offline).
   final BoardGate _gate = BoardGate(startedAt: DateTime.now());
   TvOfflineSettings _offlineSettings = TvOfflineSettings.defaults;
+
+  /// The Admin's idle videos (empty = the logo) and where the loop is in them.
+  /// The position lives here so it survives the loop being removed while orders show.
+  TvIdleVideos _idleVideos = TvIdleVideos.none;
+  final IdleLoopPosition _idleLoopPosition = IdleLoopPosition();
   bool _offlineSettingsFromServer = false;
   final FocusNode _focusNode = FocusNode();
   late String _deviceId;
@@ -139,6 +145,10 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
         _offlineSettingsFromServer = true;
         unawaited(saveTvOfflineSettings(settings));
         if (mounted && settings != _offlineSettings) setState(() => _offlineSettings = settings);
+      },
+      onIdleVideos: (videos) {
+        // Second guard (the service's gate is the first): rebuild only on a real change.
+        if (mounted && videos != _idleVideos) setState(() => _idleVideos = videos);
       },
     );
 
@@ -360,7 +370,18 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
           ? TvOfflineView(settings: _offlineSettings)
           : const ColoredBox(color: Colors.black, child: SizedBox.expand());
     }
-    if (_orders.isEmpty) return const _IdleView();
+    if (_orders.isEmpty) {
+      if (_idleVideos.urls.isEmpty) return const _IdleView();
+      // Fixed key: the 1-second redraw keeps the same loop (and its player).
+      return IdleVideoLoop(
+        key: const ValueKey('idle-video-loop'),
+        urls: _idleVideos.urls,
+        sound: _idleVideos.sound,
+        position: _idleLoopPosition,
+        fallback: const _IdleView(),
+        onProblem: _service.logIdleVideoProblem,
+      );
+    }
     return _GridView(orders: _orders, now: DateTime.now());
   }
 }

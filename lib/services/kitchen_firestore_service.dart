@@ -275,13 +275,26 @@ class KitchenFirestoreService {
     await _logTvError(deviceId, message);
   }
 
+  /// Idle videos: only REAL changes reach the screen (see [TvIdleVideosGate]).
+  final TvIdleVideosGate _idleVideosGate = TvIdleVideosGate();
+  void Function(TvIdleVideos videos)? _controlsOnIdleVideos;
+
+  /// An idle video could not play (bad link, unsupported file, stalled). Goes to
+  /// the same `TV_ERROR` log as stream errors, with its 5-minute de-duplication.
+  void logIdleVideoProblem(String message) {
+    debugPrint('[TV] idle video problem: $message');
+    if (_deviceId != null) unawaited(_logTvError(_deviceId!, 'idle video: $message'));
+  }
+
   void listenDisplayControls({
     required void Function(bool enabled, bool exists) onData,
     required void Function(Object error) onStreamError,
     required void Function(Object error) onParseError,
     void Function(TvOfflineSettings settings, bool fromServer)? onOfflineSettings,
+    void Function(TvIdleVideos videos)? onIdleVideos,
   }) {
     _controlsOnOfflineSettings = onOfflineSettings;
+    _controlsOnIdleVideos = onIdleVideos;
     _controlsOnData = onData;
     _controlsOnStreamError = onStreamError;
     _controlsOnParseError = onParseError;
@@ -308,6 +321,13 @@ class KitchenFirestoreService {
           parseTvOfflineSettings(snapshot.data()),
           !snapshot.metadata.isFromCache,
         );
+        // Idle videos (never throws). The gate drops repeats of the same list
+        // (3-min re-opens, metadata snapshots) and an empty cache copy.
+        final videos = _idleVideosGate.accept(
+          parseTvIdleVideos(snapshot.data()),
+          fromServer: !snapshot.metadata.isFromCache,
+        );
+        if (videos != null) _controlsOnIdleVideos?.call(videos);
         try {
           final enabled = parseKitchenDisplayEnabled(snapshot.data());
           onData(enabled, snapshot.exists);
