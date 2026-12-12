@@ -16,3 +16,48 @@ bool parseKitchenDisplayEnabled(Map<String, dynamic>? data) {
   }
   return value;
 }
+
+/// What the TV shows INSTEAD of the board while it cannot hear the server.
+/// Admin sets it in the billing app (`public/displayControls`); the TV keeps the
+/// last values on the device because it cannot fetch them while offline.
+///
+/// [message] empty and [showLoader] false = a blank screen (the red staff dot is
+/// always drawn on top). A missing field means the default.
+class TvOfflineSettings {
+  const TvOfflineSettings({this.message = defaultMessage, this.showLoader = true});
+
+  static const String defaultMessage = 'Updating… please ask at the counter';
+  static const int maxMessageLength = 80;
+
+  final String message;
+  final bool showLoader;
+
+  static const defaults = TvOfflineSettings();
+
+  bool get isBlank => message.isEmpty && !showLoader;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TvOfflineSettings && other.message == message && other.showLoader == showLoader;
+
+  @override
+  int get hashCode => Object.hash(message, showLoader);
+}
+
+/// Fail-open like every other field here: a missing document or field is the
+/// default, a wrong-typed field is the default too (the TV must never end up
+/// with no screen at all because of a bad value). A present string, even an empty
+/// one, is the Admin's choice.
+TvOfflineSettings parseTvOfflineSettings(Map<String, dynamic>? data) {
+  if (data == null) return TvOfflineSettings.defaults;
+  final rawMessage = data['tvOfflineMessage'];
+  final rawLoader = data['tvOfflineShowLoader'];
+  var message = TvOfflineSettings.defaultMessage;
+  if (rawMessage is String) {
+    final trimmed = rawMessage.trim();
+    message = trimmed.length > TvOfflineSettings.maxMessageLength
+        ? trimmed.substring(0, TvOfflineSettings.maxMessageLength)
+        : trimmed;
+  }
+  return TvOfflineSettings(message: message, showLoader: rawLoader is bool ? rawLoader : true);
+}

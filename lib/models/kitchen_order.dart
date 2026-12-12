@@ -90,3 +90,24 @@ List<KitchenOrder> parseKitchenOrders(Map<String, dynamic>? data) {
     );
   }).toList();
 }
+
+/// phase14 14-F (F2 / T3) — who published the board last and when (the billing
+/// app's server time). Both are null for a board written by a billing app that
+/// does not sign it yet; this never throws (a missing or odd value is simply
+/// "unknown"), and the orders parser above ignores these keys entirely.
+class BoardMeta {
+  const BoardMeta({this.publishedBy, this.publishedAt});
+
+  final String? publishedBy;
+  final DateTime? publishedAt;
+}
+
+BoardMeta parseBoardMeta(Map<String, dynamic>? data) {
+  if (data == null) return const BoardMeta();
+  final by = data['publishedBy'];
+  final at = data['publishedAt'];
+  return BoardMeta(
+    publishedBy: by is String ? by : null,
+    publishedAt: at is Timestamp ? at.toDate() : null,
+  );
+}

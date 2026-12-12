@@ -7,20 +7,30 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../logic/grid_layout.dart';
+import '../logic/tv_health.dart';
+import '../logic/tv_offline.dart';
+import '../models/display_controls.dart';
 import '../models/kitchen_order.dart';
 import '../services/app_restart.dart';
 import '../services/kitchen_firestore_service.dart';
+import '../services/tv_offline_prefs.dart';
 // Google Drive-backed idle slideshow — disabled in favor of a static logo
 // (see `_IdleView` below). Left in the tree, commented out, rather than
 // deleted: see `lib/widgets/idle_media_slideshow.dart` for the full logic
 // if this ever needs to come back.
 // import '../widgets/idle_media_slideshow.dart';
 import '../widgets/order_tile.dart';
+import '../widgets/tv_offline_view.dart';
+import '../widgets/tv_status_overlay.dart';
 
 /// If no snapshot (successful or not) has arrived on either listener for
 /// this long, the display is considered stuck and a full restart is
 /// triggered as a safety net beyond the heartbeat's own reconnect attempts.
-const Duration _kStaleThreshold = Duration(minutes: 8);
+///
+/// phase14 T2: 4 minutes, not 8 — just over one heartbeat (3 min), since a
+/// healthy TV refreshes `lastSnapshotAt` at least that often, so a frozen board
+/// is no longer shown for 8 minutes before anything happens.
+const Duration _kStaleThreshold = Duration(minutes: 4);
 
 /// Floor between auto-restarts, persisted across process restarts. Without
 /// this, a genuine extended outage (e.g. the café's wifi AP down overnight)
@@ -60,6 +70,14 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
   bool _disposed = false;
   bool _restartTriggered = false;
   bool _checkingAutoRestart = false;
+  bool _wasOffline = false;
+
+  /// The board is hidden while offline and until the server has answered again;
+  /// this is what is shown instead (the Admin's choice, kept on the device
+  /// because it cannot be fetched while offline).
+  final BoardGate _gate = BoardGate(startedAt: DateTime.now());
+  TvOfflineSettings _offlineSettings = TvOfflineSettings.defaults;
+  bool _offlineSettingsFromServer = false;
   final FocusNode _focusNode = FocusNode();
   late String _deviceId;
 
@@ -85,7 +103,18 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
       _checkStaleness();
+      _checkOffline();
+      _gate.update(
+        offline: isTvOffline(
+          fromCacheSince: _service.fromCacheSince,
+          heartbeatFailed: _service.heartbeatFailed,
+          now: DateTime.now(),
+        ),
+        lastServerSnapshotAt: _service.lastKitchenServerSnapshotAt,
+        now: DateTime.now(),
+      );
     });
+    unawaited(_loadOfflineSettings());
 
     _service.listenKitchenDisplay(
       onData: (orders, exists) {
@@ -95,12 +124,22 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
       onParseError: (error) {},
     );
 
+    _service.listenCafeStatus();
+
     _service.listenDisplayControls(
       onData: (enabled, exists) {
         if (mounted) setState(() => _kitchenDisplayEnabled = enabled);
       },
       onStreamError: (error) {},
       onParseError: (error) {},
+      onOfflineSettings: (settings, fromServer) {
+        // Only a SERVER answer counts (a cached copy may be old); it is also
+        // saved, so a restart while offline still shows the Admin's message.
+        if (!fromServer) return;
+        _offlineSettingsFromServer = true;
+        unawaited(saveTvOfflineSettings(settings));
+        if (mounted && settings != _offlineSettings) setState(() => _offlineSettings = settings);
+      },
     );
 
     // The heartbeat (network toggle + resubscribe + telemetry) starts
@@ -112,6 +151,12 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
     _deviceId = _generateRandomId();
     _service.startHeartbeat(deviceId: _deviceId);
     _loadPersistedDeviceId();
+  }
+
+  Future<void> _loadOfflineSettings() async {
+    final saved = await loadTvOfflineSettings();
+    if (!mounted || _offlineSettingsFromServer) return;
+    setState(() => _offlineSettings = saved);
   }
 
   String _generateRandomId() {
@@ -139,6 +184,26 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
     }
     if (_disposed) return;
     _service.startHeartbeat(deviceId: _deviceId);
+  }
+
+  /// phase14 T1 / T2: the moment the TV decides it is offline (the kitchen
+  /// listener stuck on cache for 20 s, or the last heartbeat failed), resubscribe
+  /// at once instead of waiting for the next 3-minute heartbeat, and leave a
+  /// `TV_ERROR` step in the log. Only on the rising edge, so a long outage does
+  /// not resubscribe every second (the heartbeat and the 4-minute watchdog, with
+  /// its 15-minute restart cooldown, still own the longer ladder).
+  void _checkOffline() {
+    if (_disposed) return;
+    final offline = isTvOffline(
+      fromCacheSince: _service.fromCacheSince,
+      heartbeatFailed: _service.heartbeatFailed,
+      now: DateTime.now(),
+    );
+    if (offline && !_wasOffline) {
+      _service.resubscribeNow();
+      unawaited(_service.logStep('tv offline: resubscribed'));
+    }
+    _wasOffline = offline;
   }
 
   /// Runs every second off `_ticker`. Cheap in the common case (a null or
@@ -185,7 +250,7 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
       // Same reasoning: never let a wedged/slow write to shared_preferences
       // delay the actual restart below.
     }
-    await _service.logRestartEvent('watchdog: stale for over 8 minutes');
+    await _service.logRestartEvent('watchdog: stale for over 4 minutes');
     await AppRestart.restart();
   }
 
@@ -249,7 +314,19 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
 
   @override
   Widget build(BuildContext context) {
-    final anyLongWait = _orders.any((o) => isLongWait(o.readySince, DateTime.now()));
+    final now = DateTime.now();
+    final anyLongWait = _orders.any((o) => isLongWait(o.readySince, now));
+    final offline = isTvOffline(
+      fromCacheSince: _service.fromCacheSince,
+      heartbeatFailed: _service.heartbeatFailed,
+      now: now,
+    );
+    final publisherMissing = isPublisherMissing(
+      publishedAtChangedAt: _service.publishedAtChangedAt,
+      cafeOpen: _service.cafeOpen,
+      tvOffline: offline,
+      now: now,
+    );
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -259,16 +336,30 @@ class _KitchenDisplayScreenState extends State<KitchenDisplayScreen>
         onKeyEvent: _onKeyEvent,
         child: Stack(
           children: [
-            Positioned.fill(child: _buildContent()),
+            Positioned.fill(child: _buildContent(now)),
             if (anyLongWait) Positioned.fill(child: _AlertBorder(animation: _alert)),
+            Positioned.fill(
+              child: TvStatusOverlay(
+                updatedAt: _service.lastSnapshotAt,
+                offline: _gate.showOfflineScreen(now),
+                publisherMissing: publisherMissing && !_gate.hidden,
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildContent() {
+  Widget _buildContent(DateTime now) {
     if (!_kitchenDisplayEnabled) return const _PausedView();
+    // Offline, or not yet heard from the server since start-up / the outage: NEVER
+    // the remembered board, only the Admin's message (the red dot is on top).
+    if (_gate.hidden) {
+      return _gate.showOfflineScreen(now)
+          ? TvOfflineView(settings: _offlineSettings)
+          : const ColoredBox(color: Colors.black, child: SizedBox.expand());
+    }
     if (_orders.isEmpty) return const _IdleView();
     return _GridView(orders: _orders, now: DateTime.now());
   }

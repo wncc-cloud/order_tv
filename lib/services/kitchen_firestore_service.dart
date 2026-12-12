@@ -4,6 +4,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/display_controls.dart';
+import '../logic/tv_offline.dart';
 import '../models/kitchen_order.dart';
 
 const String kBusinessId = 'why-not-cafe';
@@ -88,6 +89,7 @@ class KitchenFirestoreService {
   void Function(Object error)? _kitchenOnStreamError;
   void Function(Object error)? _kitchenOnParseError;
 
+  void Function(TvOfflineSettings settings, bool fromServer)? _controlsOnOfflineSettings;
   void Function(bool enabled, bool exists)? _controlsOnData;
   void Function(Object error)? _controlsOnStreamError;
   void Function(Object error)? _controlsOnParseError;
@@ -97,6 +99,36 @@ class KitchenFirestoreService {
   /// `null` until the first snapshot ever arrives. Read by the screen's
   /// staleness watchdog.
   DateTime? lastSnapshotAt;
+
+  // ---- phase14 14-F (T1 / T3) ------------------------------------------------
+
+  DateTime? _fromCacheSince;
+
+  /// When the kitchen listener started delivering CACHE snapshots (null while the
+  /// last one came from the server). Repeated cache snapshots do not reset it.
+  DateTime? get fromCacheSince => _fromCacheSince;
+
+  /// The last heartbeat's telemetry write failed or timed out.
+  bool heartbeatFailed = false;
+
+  /// The board's `publishedAt` as last seen on a SERVER snapshot, and when THIS TV
+  /// saw it change (the TV's own clock, never compared with the server's, R47).
+  DateTime? lastPublishedAt;
+  DateTime? publishedAtChangedAt;
+
+  /// When the KITCHEN listener last received a snapshot that did not come from the
+  /// cache (the board gate shows the board again only after this moves).
+  DateTime? lastKitchenServerSnapshotAt;
+
+  /// `public/cafeStatus.open`; false until known (T3 stays quiet while unknown).
+  bool cafeOpen = false;
+
+  /// `public/cafeStatus` has been read at least once (the ping slows down only
+  /// when the café is KNOWN to be closed).
+  bool cafeStatusKnown = false;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _cafeSub;
+  Timer? _cafeRetryTimer;
+  int _cafeBackoffIndex = 0;
 
   /// Timestamp/message of the most recent stream or parse error, kept for
   /// telemetry only (cleared on nothing — this is a "last seen" marker, not
@@ -133,8 +165,19 @@ class KitchenFirestoreService {
         // ever succeeds. Only counting server-confirmed snapshots here is
         // what lets the screen's staleness watchdog actually detect a truly
         // dead connection instead of being fooled by that cache replay.
-        if (!snapshot.metadata.isFromCache) {
+        if (snapshot.metadata.isFromCache) {
+          _fromCacheSince ??= DateTime.now();
+        } else {
           lastSnapshotAt = DateTime.now();
+          lastKitchenServerSnapshotAt = lastSnapshotAt;
+          _fromCacheSince = null;
+          // T3: has the Counter (or the Kitchen backup) touched the board lately?
+          final meta = parseBoardMeta(snapshot.data());
+          final at = meta.publishedAt;
+          if (at != null && at != lastPublishedAt) {
+            lastPublishedAt = at;
+            publishedAtChangedAt = DateTime.now();
+          }
         }
         try {
           final orders = parseKitchenOrders(snapshot.data());
@@ -173,11 +216,72 @@ class KitchenFirestoreService {
     });
   }
 
+  /// T3 needs to know whether the café is open (so a closed night is not
+  /// reported as "Counter tablet not updating"). One tiny public doc.
+  void listenCafeStatus() => _subscribeCafe();
+
+  void _subscribeCafe() {
+    _cafeSub?.cancel();
+    _cafeSub = _firestore
+        .doc('businesses/$kBusinessId/public/cafeStatus')
+        .snapshots()
+        .listen(
+      (snapshot) {
+        _cafeBackoffIndex = 0;
+        cafeOpen = snapshot.data()?['open'] == true;
+        if (!snapshot.metadata.isFromCache || snapshot.exists) cafeStatusKnown = true;
+      },
+      onError: (Object error) {
+        // Unknown: T3 stays quiet. Same capped backoff as the other listeners.
+        cafeOpen = false;
+        if (_deviceId != null) unawaited(_logTvError(_deviceId!, 'cafeStatus stream: $error'));
+        if (_disposed) return;
+        final delay = kReconnectBackoffSeconds[
+            _cafeBackoffIndex.clamp(0, kReconnectBackoffSeconds.length - 1)];
+        _cafeBackoffIndex++;
+        _cafeRetryTimer?.cancel();
+        _cafeRetryTimer = Timer(Duration(seconds: delay), () {
+          if (!_disposed) _subscribeCafe();
+        });
+      },
+    );
+  }
+
+  /// T2: resubscribe both listeners RIGHT NOW (no network toggle), used the
+  /// moment the TV decides it is offline instead of waiting for the next
+  /// 3-minute heartbeat.
+  void resubscribeNow() {
+    if (_disposed) return;
+    final kitchenOnData = _kitchenOnData;
+    if (kitchenOnData != null) {
+      _kitchenRetryTimer?.cancel();
+      _kitchenBackoffIndex = 0;
+      _subscribeKitchen(kitchenOnData, _kitchenOnStreamError!, _kitchenOnParseError!);
+    }
+    final controlsOnData = _controlsOnData;
+    if (controlsOnData != null) {
+      _controlsRetryTimer?.cancel();
+      _controlsBackoffIndex = 0;
+      _subscribeControls(controlsOnData, _controlsOnStreamError!, _controlsOnParseError!);
+    }
+    _subscribeCafe();
+  }
+
+  /// One recovery-ladder step in the existing `TV_ERROR` history (T2), e.g. "tv
+  /// offline: resubscribed". Best effort, deduped like every other TV_ERROR.
+  Future<void> logStep(String message) async {
+    final deviceId = _deviceId;
+    if (deviceId == null) return;
+    await _logTvError(deviceId, message);
+  }
+
   void listenDisplayControls({
     required void Function(bool enabled, bool exists) onData,
     required void Function(Object error) onStreamError,
     required void Function(Object error) onParseError,
+    void Function(TvOfflineSettings settings, bool fromServer)? onOfflineSettings,
   }) {
+    _controlsOnOfflineSettings = onOfflineSettings;
     _controlsOnData = onData;
     _controlsOnStreamError = onStreamError;
     _controlsOnParseError = onParseError;
@@ -199,6 +303,11 @@ class KitchenFirestoreService {
         if (!snapshot.metadata.isFromCache) {
           lastSnapshotAt = DateTime.now();
         }
+        // What to show while offline (never throws: bad values become defaults).
+        _controlsOnOfflineSettings?.call(
+          parseTvOfflineSettings(snapshot.data()),
+          !snapshot.metadata.isFromCache,
+        );
         try {
           final enabled = parseKitchenDisplayEnabled(snapshot.data());
           onData(enabled, snapshot.exists);
@@ -247,6 +356,45 @@ class KitchenFirestoreService {
     _heartbeatTimer = Timer.periodic(kHeartbeatResubscribeInterval, (_) {
       unawaited(_runHeartbeat(deviceId));
     });
+    _pingTimer?.cancel();
+    _pingTick = 0;
+    _pingTimer = Timer.periodic(kPingEvery, (_) {
+      final tick = _pingTick++;
+      if (pingDue(tick: tick, cafeKnownClosed: cafeStatusKnown && !cafeOpen)) {
+        unawaited(_ping(_deviceId ?? deviceId));
+      }
+    });
+  }
+
+  Timer? _pingTimer;
+  int _pingTick = 0;
+  bool _pingPending = false;
+  DateTime? _lastPingAckAt;
+
+  /// phase14 follow-up: tells the billing app this TV is alive, so the Counter
+  /// can show "TV offline" within ~2.5 min. One tiny merge-write of the same
+  /// `devices/{id}` doc the 3-minute heartbeat uses (no new rules).
+  ///
+  /// Quota care (Spark plan): never queued while offline (an offline write would
+  /// wait in memory and flush later as a burst), and never more than ONE ping
+  /// outstanding: a ping that has not been acknowledged blocks the next one.
+  Future<void> _ping(String deviceId) async {
+    if (_disposed || _pingPending || _fromCacheSince != null) return;
+    _pingPending = true;
+    try {
+      await _firestore.doc('businesses/$kBusinessId/devices/$deviceId').set({
+        'lastHeartbeatAt': FieldValue.serverTimestamp(),
+        'lastSnapshotAt': lastSnapshotAt,
+        'lastErrorAt': lastErrorAt,
+        'lastError': lastError,
+      }, SetOptions(merge: true));
+      _lastPingAckAt = DateTime.now();
+      heartbeatFailed = false; // the server answered
+    } catch (e) {
+      debugPrint('kitchen ping failed: $e');
+    } finally {
+      _pingPending = false;
+    }
   }
 
   /// Best-effort log of a stream/parse error into `clientLogs`, tagged
@@ -310,15 +458,25 @@ class KitchenFirestoreService {
     _heartbeatRunning = true;
     try {
       try {
-        await _firestore
-            .doc('businesses/$kBusinessId/devices/$deviceId')
-            .set({
-          'lastHeartbeatAt': FieldValue.serverTimestamp(),
-          'lastSnapshotAt': lastSnapshotAt,
-          'lastErrorAt': lastErrorAt,
-          'lastError': lastError,
-        }, SetOptions(merge: true)).timeout(_kHeartbeatCallTimeout);
+        final ack = _lastPingAckAt;
+        final pingedRecently = ack != null && DateTime.now().difference(ack) < const Duration(seconds: 100);
+        if (pingedRecently) {
+          // The 60 s ping already reached the server a moment ago: no second
+          // write (saves a third of the TV's writes), the server is reachable.
+          heartbeatFailed = false;
+        } else {
+          await _firestore
+              .doc('businesses/$kBusinessId/devices/$deviceId')
+              .set({
+            'lastHeartbeatAt': FieldValue.serverTimestamp(),
+            'lastSnapshotAt': lastSnapshotAt,
+            'lastErrorAt': lastErrorAt,
+            'lastError': lastError,
+          }, SetOptions(merge: true)).timeout(_kHeartbeatCallTimeout);
+          heartbeatFailed = false;
+        }
       } catch (e) {
+        heartbeatFailed = true; // T1 (b): the heartbeat itself could not reach the server
         // Telemetry is best-effort — a permission or timeout failure here
         // must never block the reconnect/resubscribe below. Logged (not
         // swallowed silently) so a missing Firestore security rule for this
@@ -353,6 +511,8 @@ class KitchenFirestoreService {
         );
       }
 
+      _subscribeCafe();
+
       final controlsOnData = _controlsOnData;
       if (controlsOnData != null) {
         _controlsRetryTimer?.cancel();
@@ -372,8 +532,11 @@ class KitchenFirestoreService {
     _disposed = true;
     _kitchenSub?.cancel();
     _controlsSub?.cancel();
+    _cafeSub?.cancel();
+    _cafeRetryTimer?.cancel();
     _kitchenRetryTimer?.cancel();
     _controlsRetryTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _pingTimer?.cancel();
   }
 }
